@@ -29,6 +29,11 @@
   },
   "license": "MIT",
   "config": {
+    "allow-plugins": {
+      "composer/package-versions-deprecated": true,
+      "infection/extension-installer": true,
+      "phpstan/extension-installer": true
+    },
     "bin-dir": "bin"
   },
   "minimum-stability": "stable"
