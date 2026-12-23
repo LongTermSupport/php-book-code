@@ -4,17 +4,95 @@ on:
   push:
     branches:
       - '*'
+    # A push of documentation alone starts no run: no job reads Markdown.
+    # Instruction Markdown stays in.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '**/CLAUDE.md'
+      - '**/AGENTS.md'
   pull_request:
     branches:
       - '*'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Prints docs, changed or full for the files the change touches; the other jobs act on it.
+  scope:
+    name: Scope of the change
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    outputs:
+      scope: ${{ steps.gate.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install actions-qa
+        uses: LongTermSupport/actions-qa-ci@2ce53e9733e98ca66f26943f15dbd3b3ba607b66 # v0.6.1
+        with:
+          args: version
+      - name: Decide the scope
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # With no base to compare with, no files are listed, and scope answers full.
+          base="$PR_BASE"
+          if [ "$EVENT" = push ]; then
+            if [ "$REF" = "refs/heads/$DEFAULT" ]; then
+              base="$BEFORE"
+            elif ! base="$(git merge-base "origin/$DEFAULT" "$GITHUB_SHA")"; then
+              base=""
+            fi
+          fi
+          changed=""
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}"; then
+            changed="$(git diff --name-only --no-renames "$base" "$GITHUB_SHA")"
+          fi
+          printf '%s\n' "$changed" |
+            actions-qa scope --event "$EVENT" --ref "$REF" --head-ref "$HEAD_REF" --title "$TITLE" >> "$GITHUB_OUTPUT"
+
+  # Runs when something that judges the project changed, a workflow among them.
+  actions-qa-ci:
+    name: actions-qa-ci
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'docs' && needs.scope.outputs.scope != 'changed' }}
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the workflows with actions-qa-ci
+        uses: LongTermSupport/actions-qa-ci@2ce53e9733e98ca66f26943f15dbd3b3ba607b66 # v0.6.1
+
   qa:
     name: Run PHPQA and Commit Changes
-    runs-on: ubuntu-latest
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'docs' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout latest Ref
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
@@ -31,5 +109,7 @@ jobs:
       - name: Run CI process
         run: bash ./ci.bash
 
+      # One leg only: two would push competing commits.
       - name: Commit and changes, eg cs fixer
+        if: matrix.runner == 'ubuntu-24.04'
         uses: EndBug/add-and-commit@v7
